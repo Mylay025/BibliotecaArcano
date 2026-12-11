@@ -153,15 +153,23 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
     setView('cart');
   }, [isOpen, initialView]);
 
+  const handleCloseDrawer = useCallback(() => {
+    if (activeOrder) {
+      onClearActiveOrder();
+      setView('cart');
+    }
+    onClose();
+  }, [activeOrder, onClearActiveOrder, onClose]);
+
   // Close on Escape
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') handleCloseDrawer();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, handleCloseDrawer]);
 
   // Reset idempotency key when cart items change
   useEffect(() => {
@@ -520,7 +528,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label={drawerTitle}
-      onClick={onClose}
+      onClick={handleCloseDrawer}
     >
       <aside
         className="w-full max-w-lg h-full bg-[#141311] border-l border-[#C69A43]/30 flex flex-col shadow-2xl"
@@ -545,7 +553,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
 
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleCloseDrawer}
             aria-label="Fechar painel"
             className="w-10 h-10 inline-flex items-center justify-center rounded-md hover:bg-[#54252C]/60 text-[#E7DDC9]/80 hover:text-[#E7DDC9] transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C69A43]"
           >
@@ -842,9 +850,10 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                       onClearActiveOrder();
                       setView('cart');
                     }}
-                    className="w-full min-h-[40px] py-2 px-4 rounded-md border border-[#C69A43]/25 text-xs text-[#E7DDC9]/75 hover:text-[#E7DDC9] hover:border-[#C69A43]/50 transition-colors cursor-pointer"
+                    className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-md bg-[#54252C]/80 hover:bg-[#54252C] border border-[#C69A43]/55 hover:border-[#C69A43] text-sm font-semibold text-[#E7DDC9] shadow-sm transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C69A43]"
                   >
-                    Cancelar e iniciar outro pedido
+                    <X className="w-4 h-4 text-[#C69A43]" aria-hidden="true" />
+                    <span>Cancelar e iniciar outro pedido</span>
                   </button>
                 </>
               )}

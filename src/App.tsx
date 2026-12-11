@@ -253,7 +253,7 @@ export default function App() {
         onClose={() => {
           setIsCartOpen(false);
           setDrawerInitialView(undefined);
-          if (activeOrder && activeOrder.status !== 'pending') {
+          if (activeOrder) {
             handleClearActiveOrder();
           }
         }}
