@@ -33,7 +33,7 @@ export const SERVER_CATALOG: ServerCatalogItem[] = [
     subtitle: 'Simbologia e Chaves Numéricas',
     description:
       'Estudo aprofundado sobre o significado oculto do número onze nas tradições iniciáticas e sistemas simbólicos antigos.',
-    price: 1.0,
+    price: 19.9,
     formats: 'PDF · EPUB',
     driveFileIdEnvVar: 'DRIVE_FILE_ID_NUMERO_XI',
     legacyDeliveryEnvVar: 'DELIVERY_URL_NUMERO_XI',

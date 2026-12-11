@@ -563,7 +563,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   <CheckCircle2 className="w-6 h-6 shrink-0 mt-0.5" aria-hidden="true" />
                   <div className="space-y-1">
                     <h3 className="font-display text-lg sm:text-xl font-semibold text-[#E7DDC9] leading-snug">
-                      Importante copiar o código e a chave para futuramente conseguir recuperar o seu pedido.
+                      Concluído. Importante copiar o código e a chave para futuramente conseguir recuperar o seu pedido.
                     </h3>
                     <p className="text-xs font-medium text-[#C69A43]">
                       Obrigado por comprar na Biblioteca Arcano!

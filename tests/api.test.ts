@@ -308,8 +308,8 @@ test('Fluxo completo Guest Checkout + Mercado Pago PIX + Webhook + Download Goog
       pix_copy_paste: string;
       qr_code_image: string;
     };
-    // 24.90 + (1.00 * 2) = 26.90 (server-authoritative, zero discount)
-    assert.equal(created.total_amount, 26.9);
+    // 24.90 + (19.90 * 2) = 64.70 (server-authoritative, zero discount)
+    assert.equal(created.total_amount, 64.7);
     assert.equal(created.discount, 0);
     assert.equal(created.status, 'pending');
     assert.ok(created.order_id.startsWith('AA-'));
@@ -383,7 +383,7 @@ test('Fluxo completo Guest Checkout + Mercado Pago PIX + Webhook + Download Goog
     const partialBody = (await partialRes.json()) as { status: string };
     assert.equal(partialBody.status, 'rejected');
 
-    // Reset order back to pending and MP amount to full 26.90 to test real approval
+    // Reset order back to pending and MP amount to full 64.70 to test real approval
     harness.orders.set(created.order_id, {
       ...harness.orders.get(created.order_id)!,
       payment_status: 'pending',
@@ -392,7 +392,7 @@ test('Fluxo completo Guest Checkout + Mercado Pago PIX + Webhook + Download Goog
       ...mpTx,
       status: 'approved',
       raw_status: 'approved',
-      transaction_amount: 26.9,
+      transaction_amount: 64.7,
       date_approved: new Date().toISOString(),
     });
 
@@ -493,7 +493,7 @@ test('Fluxo completo Guest Checkout + Mercado Pago PIX + Webhook + Download Goog
       ...mpTx,
       status: 'refunded',
       raw_status: 'refunded',
-      transaction_amount: 26.9,
+      transaction_amount: 64.7,
     });
     const ts3 = '1700000003';
     const sig3 = harness.signWebhook(created.payment_id, 'req-refund', ts3);

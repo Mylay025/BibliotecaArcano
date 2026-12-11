@@ -47,7 +47,7 @@ export const EBOOKS: Ebook[] = [
       'Tratado dedicado ao simbolismo do número onze nas correntes iniciáticas, explorando limiares, dualidade oculta e geometria sagrada.',
     longDescription:
       'Obra de investigação esotérica centrada no arquétipo do Onze como número de passagem além da década pitagórica. Reúne análises comparadas de numerologia tradicional, ordens iniciáticas e correspondências geométricas.',
-    price: 1.0,
+    price: 19.9,
     pages: 192,
     formats: 'PDF · EPUB',
     editionNote: 'Edição Integral',
