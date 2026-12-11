@@ -1,0 +1,6 @@
+{
+  "name": "Arquivo Arcano",
+  "description": "Catálogo de e-books esotéricos, grimórios, alquimia, cabala, gnose e tradições ocultas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
