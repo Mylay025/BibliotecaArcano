@@ -88,8 +88,12 @@ export const BookDetailModal: React.FC<BookDetailModalProps> = ({
 
             {/* Unboxed Spec Strip */}
             <div className="py-3 border-y border-[#C69A43]/15 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-[#E7DDC9]/75 tabular-nums">
-              <span>{ebook.pages} páginas</span>
-              <span aria-hidden="true" className="text-[#C69A43]/50">·</span>
+              {ebook.pages ? (
+                <>
+                  <span>{ebook.pages} páginas</span>
+                  <span aria-hidden="true" className="text-[#C69A43]/50">·</span>
+                </>
+              ) : null}
               <span>Formatos: {ebook.formats}</span>
               <span aria-hidden="true" className="text-[#C69A43]/50">·</span>
               <span>Download imediato</span>

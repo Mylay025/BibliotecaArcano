@@ -193,6 +193,17 @@ function MotifEmblem({ motif }: { motif: CoverMotif }) {
           <circle cx="26" cy="82" r="2.2" fill={stroke} />
         </svg>
       );
+    case 'magia-angelical':
+      return (
+        <svg viewBox="0 0 120 120" className="w-full h-full" fill="none" aria-hidden="true">
+          <circle cx="60" cy="60" r="42" stroke={stroke} strokeWidth="1.1" opacity="0.7" />
+          <circle cx="60" cy="60" r="22" stroke={stroke} strokeWidth="1.2" />
+          <path d="M18 52C32 40 44 46 60 56C76 46 88 40 102 52C92 66 78 72 60 66C42 72 28 66 18 52Z" stroke={stroke} strokeWidth="1.3" />
+          <polygon points="60,26 65,44 82,44 68,54 73,72 60,61 47,72 52,54 38,44 55,44" stroke={stroke} strokeWidth="1" opacity="0.85" />
+          <circle cx="60" cy="20" r="2.4" fill={stroke} />
+          <circle cx="60" cy="100" r="2.4" fill={stroke} />
+        </svg>
+      );
   }
 }
 

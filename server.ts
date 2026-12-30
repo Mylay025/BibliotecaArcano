@@ -4,9 +4,28 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createApiApp } from './server/app.ts';
+import { getBrazilDateInfo } from './server/adminAuth.ts';
+import {
+  cleanupExpiredVisitorRecords,
+  isDatabaseConfigured,
+} from './server/db.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+function startVisitorCleanupScheduler() {
+  const runCleanup = () => {
+    if (!isDatabaseConfigured()) return;
+    cleanupExpiredVisitorRecords(getBrazilDateInfo()).catch((err) => {
+      console.error('Erro na rotina agendada de limpeza de visitantes:', err);
+    });
+  };
+  const intervalMs = 6 * 60 * 60 * 1000;
+  const timer = setInterval(runCleanup, intervalMs);
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+}
 
 async function startServer() {
   const app = createApiApp();
@@ -34,6 +53,7 @@ async function startServer() {
 
   app.listen(port, '0.0.0.0', () => {
     console.log(`Biblioteca Arcano rodando na porta ${port}`);
+    startVisitorCleanupScheduler();
   });
 }
 

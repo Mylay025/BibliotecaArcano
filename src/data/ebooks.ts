@@ -330,6 +330,29 @@ export const EBOOKS: Ebook[] = [
       'Hierarquias Planetárias, Metais e Incensos',
     ],
   },
+  {
+    id: 'alta-magia-angelical',
+    title: 'Alta Magia Angelical',
+    subtitle: 'Da Teoria à Prática',
+    categoryId: 'magia-grimorios',
+    categoryLabel: 'Magia e grimórios',
+    description:
+      'Um compêndio dedicado à tradição da magia angelical e à nobre arte da invocação dos anjos, explorando hierarquias celestiais, rituais e conexão espiritual.',
+    longDescription:
+      'Um compêndio dedicado à tradição da magia angelical e à nobre arte da invocação dos anjos. A obra explora conceitos, fundamentos e práticas relacionadas ao universo angelical, apresentando conhecimentos esotéricos sobre hierarquias celestiais, rituais, invocações e conexão espiritual. Uma leitura voltada aos interessados em aprofundar seus estudos sobre alta magia e tradições ocultistas. Por Frater Dalton R.F. — O.G.B.',
+    price: 49.9,
+    formats: 'PDF · EPUB',
+    editionNote: 'Por Frater Dalton R.F. — O.G.B.',
+    motif: 'magia-angelical',
+    spineTone: 'burgundy',
+    coverImage: '/src/assets/images/alta_magia_angelical_capa_1798550997017.jpg',
+    chapters: [
+      'Conceitos e Fundamentos da Magia Angelical',
+      'Hierarquias Celestiais e Tradição Ocultista',
+      'Rituais e a Nobre Arte da Invocação dos Anjos',
+      'Conexão Espiritual e Prática na Alta Magia',
+    ],
+  },
 ];
 
 export function formatBRL(value: number): string {

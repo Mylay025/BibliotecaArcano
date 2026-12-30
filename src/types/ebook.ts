@@ -20,7 +20,8 @@ export type CoverMotif =
   | 'sigilos'
   | 'daemons'
   | 'magia-sangue'
-  | 'goetia-72';
+  | 'goetia-72'
+  | 'magia-angelical';
 
 export interface Ebook {
   id: string;
@@ -31,7 +32,7 @@ export interface Ebook {
   description: string;
   longDescription: string;
   price: number;
-  pages: number;
+  pages?: number;
   formats: string;
   editionNote: string;
   featured?: boolean;

@@ -3,9 +3,13 @@ import express from 'express';
 import type { Request, Response } from 'express';
 import { CATALOG_BY_ID } from './catalog.ts';
 import {
+  claimInitialAdminConfig,
+  cleanupExpiredVisitorRecords,
   createGuestOrder,
   findOrderByIdempotencyKey,
   formatDatabaseOrApiError,
+  getAdminConfig,
+  getAdminDashboardStats,
   getOrderByChargeId,
   getOrderById,
   getProductDriveFileId,
@@ -13,12 +17,25 @@ import {
   getPublishedCatalogProducts,
   hashAccessToken,
   isDatabaseConfigured,
+  recordUniqueDailyVisit,
   recordWebhookEventIdempotent,
   updateOrderAndPaymentStatus,
   verifyAccessToken,
   verifyAndConsumeEbookAccess,
 } from './db.ts';
 import type { OrderProductRecord, OrderRecord } from './db.ts';
+import {
+  constantTimeEqualString,
+  createAnonymizedVisitorKey,
+  getBrazilDateInfo,
+  hashPasswordScrypt,
+  isEnvAdminConfigured,
+  issueAdminSessionToken,
+  revokeAdminSessionToken,
+  verifyAdminSessionToken,
+  verifyEnvAdminCredentials,
+  verifyPasswordScrypt,
+} from './adminAuth.ts';
 import {
   fetchGoogleDriveFileStream,
   isGoogleDriveConfigured,
@@ -52,6 +69,13 @@ export interface ApiDependencies {
   getProductDriveFileId: typeof getProductDriveFileId;
   getProductsDriveLinkSummary: typeof getProductsDriveLinkSummary;
   recordWebhookEventIdempotent: typeof recordWebhookEventIdempotent;
+  getAdminConfig: typeof getAdminConfig;
+  claimInitialAdminConfig: typeof claimInitialAdminConfig;
+  recordUniqueDailyVisit: typeof recordUniqueDailyVisit;
+  cleanupExpiredVisitorRecords: typeof cleanupExpiredVisitorRecords;
+  getAdminDashboardStats: typeof getAdminDashboardStats;
+  isEnvAdminConfigured: () => boolean;
+  verifyEnvAdminCredentials: (username: string, password: string) => boolean;
   createMercadoPagoPixPayment: (params: {
     orderCode: string;
     amount: number;
@@ -84,6 +108,13 @@ const defaultDeps: ApiDependencies = {
   getProductDriveFileId,
   getProductsDriveLinkSummary,
   recordWebhookEventIdempotent,
+  getAdminConfig,
+  claimInitialAdminConfig,
+  recordUniqueDailyVisit,
+  cleanupExpiredVisitorRecords,
+  getAdminDashboardStats,
+  isEnvAdminConfigured,
+  verifyEnvAdminCredentials,
   createMercadoPagoPixPayment,
   fetchMercadoPagoPayment,
   fetchGoogleDriveFileStream,
@@ -120,6 +151,49 @@ function getClientIp(req: Request): string {
     return fwd.split(',')[0].trim();
   }
   return req.ip || 'unknown';
+}
+
+function extractBearerToken(req: Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader !== 'string') return null;
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  return match?.[1]?.trim() || null;
+}
+
+const recentVisitorCache = new Map<string, string>(); // visitorKey -> YYYY-MM-DD
+let lastCleanupDateStr = '';
+
+function markVisitorSeenInMemory(visitorKey: string, dateStr: string): boolean {
+  const existingDate = recentVisitorCache.get(visitorKey);
+  if (existingDate === dateStr) {
+    return false;
+  }
+  if (recentVisitorCache.size >= 5000) {
+    for (const [key, day] of recentVisitorCache.entries()) {
+      if (day !== dateStr) recentVisitorCache.delete(key);
+    }
+    if (recentVisitorCache.size >= 5000) {
+      recentVisitorCache.clear();
+    }
+  }
+  recentVisitorCache.set(visitorKey, dateStr);
+  return true;
+}
+
+async function runLazyVisitorCleanup(
+  dateInfo: ReturnType<typeof getBrazilDateInfo>,
+  deps: ApiDependencies
+): Promise<void> {
+  if (!deps.isDatabaseConfigured() || lastCleanupDateStr === dateInfo.dateStr) {
+    return;
+  }
+  lastCleanupDateStr = dateInfo.dateStr;
+  try {
+    await deps.cleanupExpiredVisitorRecords(dateInfo);
+  } catch (err) {
+    lastCleanupDateStr = '';
+    console.error('Erro na limpeza automática de visitantes:', err);
+  }
 }
 
 function roundCents(value: number): number {
@@ -820,6 +894,253 @@ export function createApiApp(customDeps?: Partial<ApiDependencies>) {
           error instanceof Error
             ? error.message
             : 'Erro ao processar download protegido do e-book.',
+      });
+    }
+  });
+
+  // F) POST /api/track-visit — Lightweight, deduplicated daily visitor counter (zero PII stored)
+  app.post('/api/track-visit', async (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    if (!checkRateLimit(`visit:${clientIp}`, 15, 60_000)) {
+      return res.status(200).json({ ok: true, counted: false });
+    }
+
+    try {
+      if (!deps.isDatabaseConfigured()) {
+        return res.status(200).json({ ok: true, counted: false });
+      }
+
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const rawVisitorId =
+        typeof body.visitor_id === 'string' &&
+        /^[a-zA-Z0-9_-]{8,80}$/.test(body.visitor_id.trim())
+          ? body.visitor_id.trim()
+          : '';
+      const userAgent =
+        typeof req.headers['user-agent'] === 'string'
+          ? req.headers['user-agent'].slice(0, 120)
+          : '';
+      const rawIdentifier = rawVisitorId || `${clientIp}|${userAgent}`;
+
+      const dateInfo = getBrazilDateInfo();
+      const visitorKey = createAnonymizedVisitorKey(
+        dateInfo.dateStr,
+        rawIdentifier
+      );
+
+      // In-memory fast-path prevents repeated DB queries from the same visitor
+      if (!markVisitorSeenInMemory(visitorKey, dateInfo.dateStr)) {
+        return res.status(200).json({ ok: true, counted: false });
+      }
+
+      await runLazyVisitorCleanup(dateInfo, deps);
+      const counted = await deps.recordUniqueDailyVisit(
+        dateInfo.dateStr,
+        dateInfo.monthStr,
+        visitorKey
+      );
+      return res.status(200).json({ ok: true, counted });
+    } catch (error) {
+      console.error('Erro em POST /api/track-visit:', error);
+      return res.status(200).json({ ok: false, counted: false });
+    }
+  });
+
+  // G) GET /api/admin/status — Safe boolean check whether admin credentials are configured
+  app.get('/api/admin/status', async (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Robots-Tag', 'noindex');
+    try {
+      if (deps.isEnvAdminConfigured()) {
+        return res.json({ configured: true, needs_setup: false });
+      }
+      if (!deps.isDatabaseConfigured()) {
+        return res.status(503).json({
+          error: 'Banco de dados não configurado no servidor.',
+        });
+      }
+      const existing = await deps.getAdminConfig();
+      return res.json({
+        configured: Boolean(existing),
+        needs_setup: !existing,
+      });
+    } catch (error) {
+      console.error('Erro em GET /api/admin/status:', error);
+      return res.status(500).json({
+        error: 'Erro ao verificar status do painel administrativo.',
+      });
+    }
+  });
+
+  // H) POST /api/admin/setup — One-time first-run claim when env credentials are not set
+  app.post('/api/admin/setup', async (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    if (!checkRateLimit(`admin-setup:${clientIp}`, 10, 15 * 60_000)) {
+      return res.status(429).json({
+        error: 'Muitas tentativas. Aguarde alguns minutos e tente novamente.',
+      });
+    }
+
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Robots-Tag', 'noindex');
+
+    try {
+      if (deps.isEnvAdminConfigured()) {
+        return res.status(409).json({
+          error: 'As credenciais administrativas já estão configuradas no ambiente.',
+        });
+      }
+      if (!deps.isDatabaseConfigured()) {
+        return res.status(503).json({
+          error: 'Banco de dados não configurado no servidor.',
+        });
+      }
+
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const username =
+        typeof body.username === 'string' ? body.username.trim() : '';
+      const password = typeof body.password === 'string' ? body.password : '';
+
+      if (username.length < 3 || username.length > 64) {
+        return res.status(400).json({
+          error: 'O usuário deve ter entre 3 e 64 caracteres.',
+        });
+      }
+      if (password.length < 8 || password.length > 128) {
+        return res.status(400).json({
+          error: 'A senha deve ter entre 8 e 128 caracteres.',
+        });
+      }
+
+      const passwordHash = await hashPasswordScrypt(password);
+      const claimed = await deps.claimInitialAdminConfig(username, passwordHash);
+      if (!claimed) {
+        return res.status(409).json({
+          error: 'A conta administrativa já foi configurada anteriormente.',
+        });
+      }
+
+      const session = issueAdminSessionToken(username);
+      return res.status(201).json({
+        token: session.token,
+        username,
+        expires_at: session.expires_at,
+      });
+    } catch (error) {
+      console.error('Erro em POST /api/admin/setup:', error);
+      return res.status(500).json({
+        error: 'Erro ao configurar acesso administrativo.',
+      });
+    }
+  });
+
+  // I) POST /api/admin/login — Authenticates admin and returns signed Bearer token
+  app.post('/api/admin/login', async (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    if (!checkRateLimit(`admin-login:${clientIp}`, 10, 15 * 60_000)) {
+      return res.status(429).json({
+        error: 'Muitas tentativas de login. Aguarde alguns minutos.',
+      });
+    }
+
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Robots-Tag', 'noindex');
+
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const username =
+        typeof body.username === 'string' ? body.username.trim() : '';
+      const password = typeof body.password === 'string' ? body.password : '';
+
+      if (!username || !password) {
+        return res.status(400).json({
+          error: 'Informe usuário e senha para acessar o painel.',
+        });
+      }
+
+      let authenticated = false;
+
+      if (deps.isEnvAdminConfigured()) {
+        authenticated = deps.verifyEnvAdminCredentials(username, password);
+      } else {
+        if (!deps.isDatabaseConfigured()) {
+          return res.status(503).json({
+            error: 'Banco de dados não configurado no servidor.',
+          });
+        }
+        const config = await deps.getAdminConfig();
+        if (!config) {
+          return res.status(409).json({
+            needs_setup: true,
+            error: 'Configure as credenciais administrativas no primeiro acesso.',
+          });
+        }
+        const userOk = constantTimeEqualString(username, config.username);
+        const passOk = await verifyPasswordScrypt(password, config.password_hash);
+        authenticated = userOk && passOk;
+      }
+
+      if (!authenticated) {
+        return res.status(401).json({
+          error: 'Usuário ou senha inválidos.',
+        });
+      }
+
+      const session = issueAdminSessionToken(username);
+      return res.json({
+        token: session.token,
+        username,
+        expires_at: session.expires_at,
+      });
+    } catch (error) {
+      console.error('Erro em POST /api/admin/login:', error);
+      return res.status(500).json({
+        error: 'Erro ao validar acesso administrativo.',
+      });
+    }
+  });
+
+  // J) POST /api/admin/logout — Revokes active Bearer session token
+  app.post('/api/admin/logout', (req: Request, res: Response) => {
+    const token = extractBearerToken(req);
+    if (token) {
+      revokeAdminSessionToken(token);
+    }
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json({ ok: true });
+  });
+
+  // K) GET /api/admin/dashboard — Protected endpoint returning visitor totals + best-sellers ranking
+  app.get('/api/admin/dashboard', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Robots-Tag', 'noindex');
+
+    const token = extractBearerToken(req);
+    const session = verifyAdminSessionToken(token);
+    if (!session) {
+      return res.status(401).json({
+        error: 'Sessão inválida ou expirada. Faça login novamente.',
+      });
+    }
+
+    try {
+      if (!deps.isDatabaseConfigured()) {
+        return res.status(503).json({
+          error: 'Banco de dados não configurado no servidor.',
+        });
+      }
+
+      const dateInfo = getBrazilDateInfo();
+      await runLazyVisitorCleanup(dateInfo, deps);
+      const stats = await deps.getAdminDashboardStats(dateInfo);
+      return res.json({
+        username: session.sub,
+        ...stats,
+      });
+    } catch (error) {
+      console.error('Erro em GET /api/admin/dashboard:', error);
+      return res.status(500).json({
+        error: 'Não foi possível carregar os dados do painel administrativo.',
       });
     }
   });

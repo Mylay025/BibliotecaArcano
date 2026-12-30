@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AboutAndFaq } from './components/AboutAndFaq';
+import { AdminPanel } from './components/AdminPanel';
 import { BookDetailModal } from './components/BookDetailModal';
 import {
   ActiveOrderState,
@@ -14,6 +15,35 @@ import { EBOOKS } from './data/ebooks';
 import { CartItem, Ebook } from './types/ebook';
 
 const STORAGE_ORDER_REF_KEY = 'aa_active_order_ref_v1';
+const STORAGE_VISIT_DATE_KEY = 'aa_visit_tracked_date';
+const STORAGE_VISITOR_UID_KEY = 'aa_visitor_uid';
+
+function getTodayBrazilDate(): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+}
+
+function getOrCreateVisitorUid(): string | null {
+  try {
+    const existing = window.localStorage.getItem(STORAGE_VISITOR_UID_KEY);
+    if (existing && /^[a-zA-Z0-9_-]{8,80}$/.test(existing)) {
+      return existing;
+    }
+    const bytes = new Uint8Array(12);
+    window.crypto.getRandomValues(bytes);
+    const created = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join(
+      ''
+    );
+    window.localStorage.setItem(STORAGE_VISITOR_UID_KEY, created);
+    return created;
+  } catch {
+    return null;
+  }
+}
 
 interface StoredOrderRef {
   order_id: string;
@@ -21,6 +51,9 @@ interface StoredOrderRef {
 }
 
 export default function App() {
+  const [isAdminRoute, setIsAdminRoute] = useState<boolean>(
+    () => window.location.pathname === '/admin'
+  );
   const [cartItems, setCartItems] = useState<CartItem[]>([]);
   const [selectedBook, setSelectedBook] = useState<Ebook | null>(null);
   const [isCartOpen, setIsCartOpen] = useState(false);
@@ -28,6 +61,62 @@ export default function App() {
     undefined
   );
   const [activeOrder, setActiveOrder] = useState<ActiveOrderState | null>(null);
+
+  useEffect(() => {
+    const handlePopState = () => {
+      setIsAdminRoute(window.location.pathname === '/admin');
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  const navigateToAdmin = useCallback(() => {
+    if (window.location.pathname !== '/admin') {
+      window.history.pushState({}, '', '/admin');
+    }
+    setIsAdminRoute(true);
+    window.scrollTo({ top: 0 });
+  }, []);
+
+  const navigateToStore = useCallback(() => {
+    if (window.location.pathname !== '/') {
+      window.history.pushState({}, '', '/');
+    }
+    setIsAdminRoute(false);
+    window.scrollTo({ top: 0 });
+  }, []);
+
+  // Lightweight daily unique visit ping (never fires on /admin, max 1 request/day)
+  useEffect(() => {
+    if (isAdminRoute) return;
+
+    const today = getTodayBrazilDate();
+    try {
+      const lastTracked = window.localStorage.getItem(STORAGE_VISIT_DATE_KEY);
+      if (lastTracked === today) return;
+    } catch {
+      // Proceed without localStorage cache
+    }
+
+    const visitorId = getOrCreateVisitorUid();
+    fetch('/api/track-visit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(visitorId ? { visitor_id: visitorId } : {}),
+    })
+      .then((res) => {
+        if (res.ok) {
+          try {
+            window.localStorage.setItem(STORAGE_VISIT_DATE_KEY, today);
+          } catch {
+            // Ignore storage errors
+          }
+        }
+      })
+      .catch(() => {
+        // Ignore silent tracking errors
+      });
+  }, [isAdminRoute]);
 
   const persistOrderReference = useCallback((order: ActiveOrderState | null) => {
     try {
@@ -214,6 +303,10 @@ export default function App() {
     document.getElementById('catalogo')?.scrollIntoView({ behavior: 'smooth' });
   };
 
+  if (isAdminRoute) {
+    return <AdminPanel onBackToStore={navigateToStore} />;
+  }
+
   return (
     <div className="min-h-screen flex flex-col bg-[#101010] text-[#E7DDC9]">
       <Header cartCount={totalCartCount} onOpenCart={handleOpenCart} />
@@ -235,7 +328,10 @@ export default function App() {
         <AboutAndFaq />
       </main>
 
-      <Footer onOpenRecovery={handleOpenRecovery} />
+      <Footer
+        onOpenRecovery={handleOpenRecovery}
+        onOpenAdmin={navigateToAdmin}
+      />
 
       <BookDetailModal
         ebook={selectedBook}

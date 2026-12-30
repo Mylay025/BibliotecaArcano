@@ -7,6 +7,7 @@ import {
   SERVER_CATALOG,
 } from './catalog.ts';
 import type { OrderPaymentStatus } from './mercadopago.ts';
+import type { BrazilDateInfo } from './adminAuth.ts';
 
 export interface OrderProductRecord {
   id: string;
@@ -368,6 +369,39 @@ export async function ensureSchema(): Promise<void> {
         );
       `);
 
+      // 7. Admin credentials table (stores scrypt hash if claimed via first-run setup)
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS admin_config (
+          key TEXT PRIMARY KEY,
+          username TEXT NOT NULL,
+          password_hash TEXT NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+
+      // 8. Lightweight aggregated visitor counters + short-lived daily deduplication
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS site_visitor_daily (
+          visit_date DATE PRIMARY KEY,
+          visitor_count INTEGER NOT NULL DEFAULT 0,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS site_visitor_monthly (
+          visit_month CHAR(7) PRIMARY KEY,
+          visitor_count INTEGER NOT NULL DEFAULT 0,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS site_visitor_seen (
+          visit_date DATE NOT NULL,
+          visitor_key TEXT NOT NULL,
+          PRIMARY KEY (visit_date, visitor_key)
+        );
+      `);
+
       // Idempotent catalog synchronization into PostgreSQL products table
       for (const item of SERVER_CATALOG) {
         const envDrive = resolveEnvDriveFileIdForBook(item.id);
@@ -400,10 +434,11 @@ export async function ensureSchema(): Promise<void> {
         );
       }
 
-      // Associate the 13 official Google Drive file IDs exclusively in google_drive_file_id
+      // Associate the 14 official Google Drive file IDs exclusively in google_drive_file_id
       // for existing product rows without altering prices, titles, descriptions, or creating duplicates.
       const OFFICIAL_PRODUCT_DRIVE_FILE_IDS: ReadonlyArray<readonly [string, string]> = [
         ['a-chave-de-salomao', '1kfat74HcDXu0XEzzCpp3vaTzS6rWQNrs'],
+        ['alta-magia-angelical', '106a1XaT6BJ3t9M_VJt3JRn4aFjznNzUU'],
         ['biblia-etiope', '1tRkaFAi_lEd7loKDhGD2iMhQI_QcPUOv'],
         ['curso-esoterico-de-cabala', '1u-eEL00RQn03Hy3dGYVObDCZIWA9mI0-'],
         ['exorcismo-ritual-romano', '1JyiFiSJthaG4OoRaonHcYyyhERUr_AGC'],
@@ -886,4 +921,201 @@ export async function recordWebhookEventIdempotent(
     [eventKey, chargeId, status, JSON.stringify(payload ?? {})]
   );
   return res.rowCount !== null && res.rowCount > 0;
+}
+
+export interface AdminConfigRow {
+  username: string;
+  password_hash: string;
+}
+
+export interface BestSellerItem {
+  product_id: string;
+  title: string;
+  releases_count: number;
+}
+
+export interface AdminDashboardStats {
+  visitors: {
+    today: number;
+    this_week: number;
+    this_month: number;
+    current_month: string;
+  };
+  best_sellers: BestSellerItem[];
+}
+
+export async function getAdminConfig(): Promise<AdminConfigRow | null> {
+  await ensureSchema();
+  const pool = getPool();
+  const res = await pool.query(
+    `SELECT username, password_hash FROM admin_config WHERE key = 'primary' LIMIT 1`
+  );
+  if (!res.rows[0]) return null;
+  return {
+    username: String(res.rows[0].username),
+    password_hash: String(res.rows[0].password_hash),
+  };
+}
+
+export async function claimInitialAdminConfig(
+  username: string,
+  passwordHash: string
+): Promise<boolean> {
+  await ensureSchema();
+  const pool = getPool();
+  const res = await pool.query(
+    `INSERT INTO admin_config (key, username, password_hash, updated_at)
+     VALUES ('primary', $1, $2, NOW())
+     ON CONFLICT (key) DO NOTHING
+     RETURNING key`,
+    [username.trim(), passwordHash]
+  );
+  return res.rowCount !== null && res.rowCount > 0;
+}
+
+export async function recordUniqueDailyVisit(
+  dateStr: string,
+  monthStr: string,
+  visitorKey: string
+): Promise<boolean> {
+  await ensureSchema();
+  const pool = getPool();
+  const res = await pool.query(
+    `WITH inserted AS (
+       INSERT INTO site_visitor_seen (visit_date, visitor_key)
+       VALUES ($1::date, $2)
+       ON CONFLICT (visit_date, visitor_key) DO NOTHING
+       RETURNING visit_date
+     ),
+     upd_daily AS (
+       INSERT INTO site_visitor_daily (visit_date, visitor_count, updated_at)
+       SELECT visit_date, 1, NOW() FROM inserted
+       ON CONFLICT (visit_date) DO UPDATE
+         SET visitor_count = site_visitor_daily.visitor_count + 1,
+             updated_at = NOW()
+       RETURNING visit_date
+     ),
+     upd_monthly AS (
+       INSERT INTO site_visitor_monthly (visit_month, visitor_count, updated_at)
+       SELECT $3, 1, NOW() FROM inserted
+       ON CONFLICT (visit_month) DO UPDATE
+         SET visitor_count = site_visitor_monthly.visitor_count + 1,
+             updated_at = NOW()
+       RETURNING visit_month
+     )
+     SELECT (SELECT COUNT(*)::int FROM inserted) AS inserted_count`,
+    [dateStr, visitorKey, monthStr]
+  );
+  return Number(res.rows[0]?.inserted_count ?? 0) > 0;
+}
+
+/**
+ * Consolidates prior-month daily counts into site_visitor_monthly before removing
+ * stale per-day deduplication hashes and expired daily visitor rows.
+ */
+export async function cleanupExpiredVisitorRecords(
+  dateInfo: BrazilDateInfo
+): Promise<{ removedSeen: number; removedDaily: number }> {
+  await ensureSchema();
+  const pool = getPool();
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    // Preserve monthly aggregated indicators from any completed prior months
+    await client.query(
+      `INSERT INTO site_visitor_monthly (visit_month, visitor_count, updated_at)
+       SELECT TO_CHAR(visit_date, 'YYYY-MM'), SUM(visitor_count)::int, NOW()
+       FROM site_visitor_daily
+       WHERE visit_date < $1::date
+       GROUP BY TO_CHAR(visit_date, 'YYYY-MM')
+       ON CONFLICT (visit_month) DO UPDATE
+         SET visitor_count = GREATEST(
+               site_visitor_monthly.visitor_count,
+               EXCLUDED.visitor_count
+             ),
+             updated_at = NOW()`,
+      [dateInfo.prevMonthEndStr]
+    );
+
+    // Clear daily deduplication hashes from previous days (only today's hashes stay active)
+    const seenRes = await client.query(
+      `DELETE FROM site_visitor_seen WHERE visit_date < $1::date`,
+      [dateInfo.dateStr]
+    );
+
+    // Remove daily rows older than the start of the current month AND current week
+    const dailyRes = await client.query(
+      `DELETE FROM site_visitor_daily
+       WHERE visit_date < LEAST($1::date, $2::date)`,
+      [dateInfo.prevMonthEndStr, dateInfo.weekStartStr]
+    );
+
+    await client.query('COMMIT');
+    return {
+      removedSeen: seenRes.rowCount ?? 0,
+      removedDaily: dailyRes.rowCount ?? 0,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function getAdminDashboardStats(
+  dateInfo: BrazilDateInfo
+): Promise<AdminDashboardStats> {
+  await ensureSchema();
+  const pool = getPool();
+
+  const [todayRes, weekRes, monthRes, rankingRes] = await Promise.all([
+    pool.query(
+      `SELECT COALESCE(visitor_count, 0)::int AS total
+       FROM site_visitor_daily
+       WHERE visit_date = $1::date
+       LIMIT 1`,
+      [dateInfo.dateStr]
+    ),
+    pool.query(
+      `SELECT COALESCE(SUM(visitor_count), 0)::int AS total
+       FROM site_visitor_daily
+       WHERE visit_date >= $1::date AND visit_date <= $2::date`,
+      [dateInfo.weekStartStr, dateInfo.dateStr]
+    ),
+    pool.query(
+      `SELECT COALESCE(visitor_count, 0)::int AS total
+       FROM site_visitor_monthly
+       WHERE visit_month = $1
+       LIMIT 1`,
+      [dateInfo.monthStr]
+    ),
+    pool.query(
+      `SELECT p.id AS product_id,
+              p.title,
+              COUNT(ea.id) FILTER (WHERE ea.status = 'active')::int AS releases_count
+       FROM products p
+       LEFT JOIN ebook_accesses ea ON ea.product_id = p.id
+       WHERE p.published = TRUE
+       GROUP BY p.id, p.title
+       HAVING COUNT(ea.id) FILTER (WHERE ea.status = 'active') > 0
+       ORDER BY releases_count DESC, p.title ASC`
+    ),
+  ]);
+
+  return {
+    visitors: {
+      today: Number(todayRes.rows[0]?.total ?? 0),
+      this_week: Number(weekRes.rows[0]?.total ?? 0),
+      this_month: Number(monthRes.rows[0]?.total ?? 0),
+      current_month: dateInfo.monthStr,
+    },
+    best_sellers: rankingRes.rows.map((r) => ({
+      product_id: String(r.product_id),
+      title: String(r.title),
+      releases_count: Number(r.releases_count),
+    })),
+  };
 }

@@ -2,9 +2,13 @@ import React from 'react';
 
 interface FooterProps {
   onOpenRecovery: () => void;
+  onOpenAdmin?: () => void;
 }
 
-export const Footer: React.FC<FooterProps> = ({ onOpenRecovery }) => {
+export const Footer: React.FC<FooterProps> = ({
+  onOpenRecovery,
+  onOpenAdmin,
+}) => {
   return (
     <footer className="bg-[#0d0c0b] border-t border-[#C69A43]/20 py-10">
       <div className="max-w-6xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6">
@@ -40,6 +44,15 @@ export const Footer: React.FC<FooterProps> = ({ onOpenRecovery }) => {
           >
             Recuperar Pedido
           </button>
+          {onOpenAdmin && (
+            <button
+              type="button"
+              onClick={onOpenAdmin}
+              className="text-[#E7DDC9]/45 hover:text-[#C69A43] transition-colors cursor-pointer"
+            >
+              Admin
+            </button>
+          )}
         </nav>
 
         <p className="text-xs text-[#E7DDC9]/50 tabular-nums">

@@ -7,7 +7,7 @@ import { createApiApp } from '../server/app.ts';
 import type { ApiDependencies } from '../server/app.ts';
 import { SERVER_CATALOG } from '../server/catalog.ts';
 import { hashAccessToken, verifyAccessToken } from '../server/db.ts';
-import type { OrderRecord } from '../server/db.ts';
+import type { AdminConfigRow, OrderRecord } from '../server/db.ts';
 import type {
   MercadoPagoPaymentDetails,
   OrderPaymentStatus,
@@ -44,6 +44,10 @@ function createTestHarness() {
   }
 
   let accessSeq = 1;
+  let adminConfig: AdminConfigRow | null = null;
+  const dailySeen = new Set<string>();
+  const dailyCounts = new Map<string, number>();
+  const monthlyCounts = new Map<string, number>();
 
   const testDeps: Partial<ApiDependencies> = {
     isDatabaseConfigured: () => true,
@@ -163,6 +167,81 @@ function createTestHarness() {
       webhookEvents.add(eventKey);
       return true;
     },
+    isEnvAdminConfigured: () => false,
+    verifyEnvAdminCredentials: () => false,
+    getAdminConfig: async () => adminConfig,
+    claimInitialAdminConfig: async (username, passwordHash) => {
+      if (adminConfig) return false;
+      adminConfig = { username, password_hash: passwordHash };
+      return true;
+    },
+    recordUniqueDailyVisit: async (dateStr, monthStr, visitorKey) => {
+      const seenKey = `${dateStr}:${visitorKey}`;
+      if (dailySeen.has(seenKey)) return false;
+      dailySeen.add(seenKey);
+      dailyCounts.set(dateStr, (dailyCounts.get(dateStr) ?? 0) + 1);
+      monthlyCounts.set(monthStr, (monthlyCounts.get(monthStr) ?? 0) + 1);
+      return true;
+    },
+    cleanupExpiredVisitorRecords: async (dateInfo) => {
+      let removedSeen = 0;
+      for (const key of Array.from(dailySeen)) {
+        const d = key.slice(0, 10);
+        if (d < dateInfo.dateStr) {
+          dailySeen.delete(key);
+          removedSeen += 1;
+        }
+      }
+      let removedDaily = 0;
+      const bound =
+        dateInfo.prevMonthEndStr < dateInfo.weekStartStr
+          ? dateInfo.prevMonthEndStr
+          : dateInfo.weekStartStr;
+      for (const d of Array.from(dailyCounts.keys())) {
+        if (d < bound) {
+          dailyCounts.delete(d);
+          removedDaily += 1;
+        }
+      }
+      return { removedSeen, removedDaily };
+    },
+    getAdminDashboardStats: async (dateInfo) => {
+      let weekTotal = 0;
+      for (const [d, count] of dailyCounts.entries()) {
+        if (d >= dateInfo.weekStartStr && d <= dateInfo.dateStr) {
+          weekTotal += count;
+        }
+      }
+      const countsByProduct = new Map<string, number>();
+      for (const acc of accesses.values()) {
+        if (acc.status === 'active') {
+          countsByProduct.set(
+            acc.product_id,
+            (countsByProduct.get(acc.product_id) ?? 0) + 1
+          );
+        }
+      }
+      const best_sellers = Array.from(countsByProduct.entries())
+        .map(([product_id, releases_count]) => ({
+          product_id,
+          title:
+            SERVER_CATALOG.find((c) => c.id === product_id)?.title ?? product_id,
+          releases_count,
+        }))
+        .sort(
+          (a, b) =>
+            b.releases_count - a.releases_count || a.title.localeCompare(b.title)
+        );
+      return {
+        visitors: {
+          today: dailyCounts.get(dateInfo.dateStr) ?? 0,
+          this_week: weekTotal,
+          this_month: monthlyCounts.get(dateInfo.monthStr) ?? 0,
+          current_month: dateInfo.monthStr,
+        },
+        best_sellers,
+      };
+    },
     createMercadoPagoPixPayment: async ({ orderCode, amount }) => {
       const id = String(mpCounter++);
       const details: MercadoPagoPaymentDetails = {
@@ -256,7 +335,7 @@ test('Fluxo completo Guest Checkout + Mercado Pago PIX + Webhook + Download Goog
     const catalogData = (await catalogRes.json()) as {
       products: Array<Record<string, unknown>>;
     };
-    assert.equal(catalogData.products.length, 13);
+    assert.equal(catalogData.products.length, 14);
     assert.equal(catalogData.products[0].google_drive_file_id, undefined);
 
     // 2. Reject card payment (not available) and invalid product
@@ -563,6 +642,179 @@ test('Estados de PIX rejeitado, cancelado e expirado permanecem bloqueados', asy
       );
       assert.equal(dlRes.status, 403);
     }
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Painel Administrativo: setup único, autenticação, logout, visitantes únicos e ranking', async () => {
+  const harness = createTestHarness();
+  const srv = await startTestServer(harness.testDeps);
+
+  try {
+    // 1. Dashboard blocked without Bearer token
+    const unauthRes = await fetch(`${srv.baseUrl}/api/admin/dashboard`);
+    assert.equal(unauthRes.status, 401);
+
+    // 2. Status indicates first-run setup needed
+    const statusRes = await fetch(`${srv.baseUrl}/api/admin/status`);
+    assert.equal(statusRes.status, 200);
+    const statusData = (await statusRes.json()) as {
+      configured: boolean;
+      needs_setup: boolean;
+    };
+    assert.equal(statusData.configured, false);
+    assert.equal(statusData.needs_setup, true);
+
+    // 3. First-run setup succeeds once and returns token; second attempt fails with 409
+    const setupRes = await fetch(`${srv.baseUrl}/api/admin/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'admin_test',
+        password: 'StrongPass123!',
+      }),
+    });
+    assert.equal(setupRes.status, 201);
+    const setupData = (await setupRes.json()) as {
+      token: string;
+      username: string;
+    };
+    assert.ok(setupData.token.length > 20);
+    assert.equal(setupData.username, 'admin_test');
+
+    const setupAgainRes = await fetch(`${srv.baseUrl}/api/admin/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'attacker',
+        password: 'OtherPassword123!',
+      }),
+    });
+    assert.equal(setupAgainRes.status, 409);
+
+    // 4. Login rejects wrong password and accepts valid credentials
+    const badLoginRes = await fetch(`${srv.baseUrl}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'admin_test',
+        password: 'WrongPassword!',
+      }),
+    });
+    assert.equal(badLoginRes.status, 401);
+
+    const loginRes = await fetch(`${srv.baseUrl}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'admin_test',
+        password: 'StrongPass123!',
+      }),
+    });
+    assert.equal(loginRes.status, 200);
+    const loginData = (await loginRes.json()) as { token: string };
+    const authToken = loginData.token;
+
+    // 5. Track visits: deduplicate repeated hits from same visitor_id on same day
+    const v1First = await fetch(`${srv.baseUrl}/api/track-visit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ visitor_id: 'visitor_unique_test_0001' }),
+    });
+    assert.equal(v1First.status, 200);
+    const v1FirstBody = (await v1First.json()) as { counted: boolean };
+    assert.equal(v1FirstBody.counted, true);
+
+    const v1Dup = await fetch(`${srv.baseUrl}/api/track-visit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ visitor_id: 'visitor_unique_test_0001' }),
+    });
+    assert.equal(v1Dup.status, 200);
+    const v1DupBody = (await v1Dup.json()) as { counted: boolean };
+    assert.equal(v1DupBody.counted, false);
+
+    const v2First = await fetch(`${srv.baseUrl}/api/track-visit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ visitor_id: 'visitor_unique_test_0002' }),
+    });
+    assert.equal(v2First.status, 200);
+    const v2FirstBody = (await v2First.json()) as { counted: boolean };
+    assert.equal(v2FirstBody.counted, true);
+
+    // 6. Seed active download releases (2 for numero-xi, 1 for o-caibalion, 1 revoked)
+    harness.accesses.set('AA-1:numero-xi', {
+      id: 1,
+      order_id: 'AA-1',
+      product_id: 'numero-xi',
+      access_token_hash: 'h1',
+      status: 'active',
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+      download_count: 1,
+    });
+    harness.accesses.set('AA-2:numero-xi', {
+      id: 2,
+      order_id: 'AA-2',
+      product_id: 'numero-xi',
+      access_token_hash: 'h2',
+      status: 'active',
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+      download_count: 0,
+    });
+    harness.accesses.set('AA-3:o-caibalion', {
+      id: 3,
+      order_id: 'AA-3',
+      product_id: 'o-caibalion',
+      access_token_hash: 'h3',
+      status: 'active',
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+      download_count: 0,
+    });
+    harness.accesses.set('AA-4:o-caibalion', {
+      id: 4,
+      order_id: 'AA-4',
+      product_id: 'o-caibalion',
+      access_token_hash: 'h4',
+      status: 'revoked',
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+      download_count: 0,
+    });
+
+    // 7. Authenticated dashboard returns accurate counters and ranking
+    const dashRes = await fetch(`${srv.baseUrl}/api/admin/dashboard`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    assert.equal(dashRes.status, 200);
+    const dash = (await dashRes.json()) as {
+      visitors: { today: number; this_week: number; this_month: number };
+      best_sellers: Array<{
+        product_id: string;
+        title: string;
+        releases_count: number;
+      }>;
+    };
+    assert.equal(dash.visitors.today, 2);
+    assert.equal(dash.visitors.this_week, 2);
+    assert.equal(dash.visitors.this_month, 2);
+    assert.equal(dash.best_sellers.length, 2);
+    assert.equal(dash.best_sellers[0].product_id, 'numero-xi');
+    assert.equal(dash.best_sellers[0].releases_count, 2);
+    assert.equal(dash.best_sellers[1].product_id, 'o-caibalion');
+    assert.equal(dash.best_sellers[1].releases_count, 1);
+
+    // 8. Logout revokes Bearer token immediately
+    const logoutRes = await fetch(`${srv.baseUrl}/api/admin/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    assert.equal(logoutRes.status, 200);
+
+    const afterLogoutRes = await fetch(`${srv.baseUrl}/api/admin/dashboard`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    assert.equal(afterLogoutRes.status, 401);
   } finally {
     await srv.close();
   }
